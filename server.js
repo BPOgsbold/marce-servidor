@@ -2160,6 +2160,7 @@ app.get('/api/panel/base-asesor', exigirClave, cachear(60000), async (req, res) 
         x.total += 1;
         if (f.estado === 'pendiente') x.pendientes += 1; else if (f.estado === 'en_gestion') x.enGestion += 1; else x.gestionadosTodo = (x.gestionadosTodo || 0) + 1;
         if (f.cargado && (!x.cargado || f.cargado > x.cargado)) x.cargado = f.cargado;
+        if (f.estado === 'no_contesto') x.noContestoAhora = (x.noContestoAhora || 0) + 1; // todos, sin importar el filtro de fecha
         if (!enRango(f)) continue;
         const sinMarcar = ['pendiente', 'en_gestion'].includes(f.estado);
         if (sinMarcar && !m) continue;
@@ -2192,6 +2193,9 @@ app.post('/api/panel/base-asesor/accion', exigirClave, async (req, res) => {
     if (!cedula) return res.status(400).json({ error: 'Falta la cédula.' });
     let aNombre = null;
     if (accion === 'reasignar' || accion === 'asignar') { if (esBolsa(aCedula)) aNombre = aCedula === 'BOLSA_M' ? '📦 Bolsa Móvil sin asignar' : '📦 Bolsa sin asignar'; else { const f = await resolverAsesor(aCedula); if (!f) return res.status(400).json({ error: 'La cédula destino no está en Asesores.' }); aNombre = f.nombre; } }
+    // Quitar base sin tocar a un asesor: vuelve a la bolsa general para asignarla de nuevo
+    if (accion === 'quitar' && !esBolsa(cedula)) { const f = await resolverAsesor(cedula).catch(() => null); return res.json({ ok: true, n: await db.devolverABolsa(String(cedula), /m[oó]vil|portab|pos\s?pago|portapost|listado/i.test(f?.campana || '') ? 'BOLSA_M' : 'BOLSA', null, lote || null) }); }
+    if (accion === 'devolver') { if (esBolsa(cedula)) return res.status(400).json({ error: 'Ya está en la bolsa.' }); return res.json({ ok: true, n: await db.devolverABolsa(String(cedula), esBolsa(aCedula) ? aCedula : 'BOLSA', cantidad, lote || null, Boolean(req.body?.noContesto)) }); }
     if (accion === 'asignar') return res.json({ ok: true, n: await db.asignarDeBolsa(cantidad, String(aCedula), aNombre, lote || null, esBolsa(cedula) ? cedula : 'BOLSA') });
     // Quita los clientes repetidos (mismo celular y misma OT) que aún no se han gestionado; deja el primero que se cargó
     if (accion === 'duplicados') {
@@ -2286,6 +2290,47 @@ app.get('/api/panel/ocm/resumen', exigirClave, cachear(180000), async (req, res)
   } catch (err) { res.status(500).json({ error: ERR_RES(err) }); }
 });
 // Compactar: a los días anteriores a una fecha se les borra el detalle (teléfonos) y queda solo el resumen. Libera espacio en Supabase.
+// Embudo por TELÉFONO ÚNICO en el rango: cada número cuenta una sola vez, con la mejor etapa que alcanzó en cualquier día o campaña.
+// También dice cuántas veces se repitieron los números (marcados en varios días o en varias campañas).
+app.get('/api/panel/ocm/unicos', exigirClave, cachear(180000), async (req, res) => {
+  try {
+    const { desde, hasta } = req.query;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(desde || '') || !/^\d{4}-\d{2}-\d{2}$/.test(hasta || '')) return res.status(400).json({ error: 'Fechas inválidas.' });
+    const camps = req.query.campanas ? String(req.query.campanas).split('|') : null;
+    const filas = await db.leerOcmMarcados(desde, hasta);
+    const niv = new Map(), diasTel = new Map(), telDia = new Set();
+    let registros = 0; const sinDetalle = new Set(), diasCon = new Set();
+    for (const f of filas) {
+      if (camps && !camps.includes(f.campana || '')) continue;
+      const marc = String(f.marcados || '');
+      if (!marc) { sinDetalle.add(f.dia); continue; }
+      diasCon.add(f.dia);
+      for (const p of marc.split(',')) {
+        const i = p.indexOf(':'); if (i < 1) continue;
+        const t = p.slice(0, i), n = Math.min(parseInt(p.slice(i + 1), 10) || 0, 6);
+        registros += 1;
+        if (!(niv.get(t) >= n)) niv.set(t, n);
+        const k = f.dia + '|' + t;
+        if (!telDia.has(k)) { telDia.add(k); diasTel.set(t, (diasTel.get(t) || 0) + 1); }
+      }
+    }
+    const L = [0, 1, 2, 3, 4, 5, 6].map((k) => { let c = 0; for (const n of niv.values()) if (n >= k) c += 1; return c; });
+    const rep = [0, 0, 0, 0]; for (const c of diasTel.values()) rep[Math.min(c, 4) - 1] += 1;
+    // Cruce con Marce por teléfono único: interesados de OCM registrados en Marce y ventas digitadas en Marce de números marcados
+    let intsMarce = null, ventasMarce = null;
+    try {
+      const m = await db.marceDesde(isoColombia(desde, false));
+      const fin = isoColombia(hasta, true);
+      const partes = (t) => String(t || '').split(/[\/,;|]|\sy\s/i).map((x) => x.replace(/\D/g, '').slice(-10)).filter((x) => x.length >= 7);
+      const enM = new Set();
+      for (const r of [...m.interesados, ...m.ventas]) if (r.created_at < fin) for (const t of partes(r.telefono)) enM.add(t);
+      intsMarce = 0; for (const [t, n] of niv) if (n >= 5 && enM.has(t.replace(/\D/g, '').slice(-10))) intsMarce += 1;
+      const vistos = new Set(); ventasMarce = 0;
+      for (const v of m.ventas) if (v.created_at < fin && !vistos.has(v.id) && partes(v.telefono).some((t) => niv.has(t) || niv.has('57' + t))) { vistos.add(v.id); ventasMarce += 1; }
+    } catch (e) { console.error('ocm unicos marce:', e.message); }
+    res.json({ L, unicos: niv.size, telDias: telDia.size, registros, rep, dias: diasCon.size, sinDetalle: [...sinDetalle].sort(), intsMarce, ventasMarce });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.post('/api/panel/ocm/compactar', exigirClave, async (req, res) => {
   try {
     const antes = /^\d{4}-\d{2}-\d{2}$/.test(req.body?.antesDe || '') ? req.body.antesDe : null;

@@ -693,6 +693,17 @@ async function marceDesde(desde) {
   const [interesados, ventas] = await Promise.all([leer('interesados', 'id, telefono, asesor, resultado, created_at'), leer('ventas', 'id, telefono, asesor, created_at, numero_ot')]);
   return { interesados, ventas };
 }
+// Solo los teléfonos marcados (tel:nivel:hora) de cada día y campaña, para contar teléfonos únicos en un rango
+async function leerOcmMarcados(desde, hasta) {
+  let filas = [];
+  for (let i = 0; i < 5000; i += 100) {
+    const { data, error } = await getClient().from('marce_ocm_dia').select('dia, campana, marcados').gte('dia', desde).lte('dia', hasta).order('dia').order('campana').range(i, i + 99);
+    if (error) throw error;
+    filas = filas.concat(data || []);
+    if (!data || data.length < 100) break;
+  }
+  return filas;
+}
 async function leerOcmDias(desde, hasta) {
   const { data, error } = await getClient().from('marce_ocm_dia').select('*').gte('dia', desde).lte('dia', hasta).order('dia').limit(400);
   if (error) throw error;
@@ -978,6 +989,25 @@ async function asignarDeBolsa(cantidad, aCedula, aNombre, lote, bolsa = 'BOLSA')
   }
   return n;
 }
+// Quita base sin tocar a un asesor y la devuelve a la bolsa (no se borra): pendientes y abiertos, del final de su cola hacia atrás
+async function devolverABolsa(cedula, bolsa, cantidad, lote, noContesto) {
+  const c = getClient();
+  const nombre = bolsa === 'BOLSA_M' ? '📦 Bolsa Móvil sin asignar' : '📦 Bolsa sin asignar';
+  // noContesto = los que el asesor llamó y no contestaron: vuelven a la bolsa como pendientes para que otro asesor los llame
+  const estados = noContesto ? ['no_contesto'] : ['pendiente', 'en_gestion'];
+  let q = c.from(BA).select('id').eq('cedula', cedula).in('estado', estados).order('id', { ascending: false }).limit(Math.min(+cantidad || 20000, 20000));
+  if (lote) q = q.eq('lote', lote);
+  const { data, error } = await q;
+  if (error) throw error;
+  const ids = (data || []).map((x) => x.id);
+  let n = 0;
+  for (let i = 0; i < ids.length; i += 500) {
+    const { data: up, error: e2 } = await c.from(BA).update(noContesto ? { cedula: bolsa, asesor: nombre, estado: 'pendiente', tomado_at: null, contesto: null, gestionado_at: null } : { cedula: bolsa, asesor: nombre, estado: 'pendiente', tomado_at: null }).in('id', ids.slice(i, i + 500)).eq('cedula', cedula).in('estado', estados).select('id');
+    if (e2) throw e2;
+    n += (up || []).length;
+  }
+  return n;
+}
 async function accionBaseAsesor(accion, { cedula, lote, aCedula, aNombre }) {
   const c = getClient();
   let q;
@@ -993,14 +1023,14 @@ async function accionBaseAsesor(accion, { cedula, lote, aCedula, aNombre }) {
 }
 
 module.exports = {
-  insertarBaseAsesor, asignarDeBolsa, borrarIdsBase, tomarBaseAsesor, leerBaseAsesorCampos, seguimientosBaseAsesor, gestionadosBaseAsesor, guardarResultadoBase, leerFilaBase, detalleBaseAsesor, accionBaseAsesor,
+  insertarBaseAsesor, asignarDeBolsa, borrarIdsBase, tomarBaseAsesor, leerBaseAsesorCampos, seguimientosBaseAsesor, gestionadosBaseAsesor, guardarResultadoBase, leerFilaBase, detalleBaseAsesor, accionBaseAsesor, devolverABolsa,
   marcarInteresadosVenta,
   mapaInteresadosPorCelular, interesadoDeVenta, enlazarVentasImportadas,
   obtenerClienteOVenta,
   ventasGestionadasDia,
   ventasPorAgenda,
   leerCampanasDia, guardarCampanaDia,
-  guardarOcmDia, leerOcmDias, borrarOcmDia, marcePorTelefonos, marceDesde, leerOcmResumenes, leerOcmFila, guardarOcmResumen, compactarOcmDia, ventasCreadasEntre,
+  guardarOcmDia, leerOcmDias, borrarOcmDia, marcePorTelefonos, marceDesde, leerOcmMarcados, leerOcmResumenes, leerOcmFila, guardarOcmResumen, compactarOcmDia, ventasCreadasEntre,
   guardarBaseDia, leerBasesDia, diasBases, borrarBaseDia, leerOcmDia, diasOcm, interesadosDelDia,
   llavesVentas, insertarVentasLote, deshacerImportacion, contarImportadas,
   panelDatos,
