@@ -2160,7 +2160,6 @@ app.get('/api/panel/base-asesor', exigirClave, cachear(60000), async (req, res) 
         x.total += 1;
         if (f.estado === 'pendiente') x.pendientes += 1; else if (f.estado === 'en_gestion') x.enGestion += 1; else x.gestionadosTodo = (x.gestionadosTodo || 0) + 1;
         if (f.cargado && (!x.cargado || f.cargado > x.cargado)) x.cargado = f.cargado;
-        if (f.estado === 'no_contesto') x.noContestoAhora = (x.noContestoAhora || 0) + 1; // todos, sin importar el filtro de fecha
         if (!enRango(f)) continue;
         const sinMarcar = ['pendiente', 'en_gestion'].includes(f.estado);
         if (sinMarcar && !m) continue;
@@ -2195,7 +2194,7 @@ app.post('/api/panel/base-asesor/accion', exigirClave, async (req, res) => {
     if (accion === 'reasignar' || accion === 'asignar') { if (esBolsa(aCedula)) aNombre = aCedula === 'BOLSA_M' ? '📦 Bolsa Móvil sin asignar' : '📦 Bolsa sin asignar'; else { const f = await resolverAsesor(aCedula); if (!f) return res.status(400).json({ error: 'La cédula destino no está en Asesores.' }); aNombre = f.nombre; } }
     // Quitar base sin tocar a un asesor: vuelve a la bolsa general para asignarla de nuevo
     if (accion === 'quitar' && !esBolsa(cedula)) { const f = await resolverAsesor(cedula).catch(() => null); return res.json({ ok: true, n: await db.devolverABolsa(String(cedula), /m[oó]vil|portab|pos\s?pago|portapost|listado/i.test(f?.campana || '') ? 'BOLSA_M' : 'BOLSA', null, lote || null) }); }
-    if (accion === 'devolver') { if (esBolsa(cedula)) return res.status(400).json({ error: 'Ya está en la bolsa.' }); return res.json({ ok: true, n: await db.devolverABolsa(String(cedula), esBolsa(aCedula) ? aCedula : 'BOLSA', cantidad, lote || null, Boolean(req.body?.noContesto)) }); }
+    if (accion === 'devolver') { if (esBolsa(cedula)) return res.status(400).json({ error: 'Ya está en la bolsa.' }); return res.json({ ok: true, n: await db.devolverABolsa(String(cedula), esBolsa(aCedula) ? aCedula : 'BOLSA', cantidad, lote || null) }); }
     if (accion === 'asignar') return res.json({ ok: true, n: await db.asignarDeBolsa(cantidad, String(aCedula), aNombre, lote || null, esBolsa(cedula) ? cedula : 'BOLSA') });
     // Quita los clientes repetidos (mismo celular y misma OT) que aún no se han gestionado; deja el primero que se cargó
     if (accion === 'duplicados') {
