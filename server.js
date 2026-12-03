@@ -283,7 +283,7 @@ function validarFechaPasada(crudo) {
 const TEXTO_TORRE = { instalado: '✅ Instalado', reagendado: '📅 Reagendado', cancelado: '🚫 Cancelado', pendiente: '⏳ Pendiente', iniciado: '🚚 Iniciado', sin_iniciar_am: '🕗 Sin iniciar AM', sin_iniciar_pm: '🕑 Sin iniciar PM' };
 const fechaDM = (iso) => (/^\d{4}-\d{2}-\d{2}/.test(iso || '') ? iso.slice(0, 10).split('-').reverse().join('/') : '');
 const textoTorre = (v) => v.torre_salida ? `Torre: ${TEXTO_TORRE[v.torre_salida] || v.torre_salida}${v.torre_fecha_reagenda ? ` → ${fechaDM(v.torre_fecha_reagenda)}` : ''}${v.torre_motivo ? ` (${v.torre_motivo})` : ''}` : '';
-const TEXTO_APROBACION = { cantada_viable: '✅ Cantada viable', cantada_no_viable: '⚖️ Cantada no viable (50/50)', rechazada: '⛔ Rechazada (no cantada)' };
+const TEXTO_APROBACION = { cantada_viable: '✅ Cantada viable', cantada_no_viable: '⚖️ Cantada no viable (50/50)', escalado: '🔺 Escalado', rechazada: '⛔ Rechazada (no cantada)' };
 // Estado de instalación de una venta (lo marca el back office en el panel).
 function textoInstalacion(v) {
   const fecha = v.instalacion_fecha
@@ -2292,6 +2292,51 @@ app.get('/api/panel/ocm/resumen', exigirClave, cachear(180000), async (req, res)
 // Compactar: a los días anteriores a una fecha se les borra el detalle (teléfonos) y queda solo el resumen. Libera espacio en Supabase.
 // Embudo por TELÉFONO ÚNICO en el rango: cada número cuenta una sola vez, con la mejor etapa que alcanzó en cualquier día o campaña.
 // También dice cuántas veces se repitieron los números (marcados en varios días o en varias campañas).
+// Origen de cada venta del BO: de qué base vino (fuente y sub-base de "Gestión base de datos") y quién la marcó en OCM
+// (asesor, hora, canal/skill, procedencia y tipificación). Se busca por celular en el día de la venta y los 3 días anteriores.
+const ORIGEN_DIA = new Map(); // dia -> { t, idxBase, idxOcm }
+async function indiceOrigen(dia) {
+  const c = ORIGEN_DIA.get(dia);
+  const vida = dia >= hoyCO() ? 120000 : 1800000;
+  if (c && Date.now() - c.t < vida) return c;
+  const { bases, ocm } = await db.leerOrigenDia(dia);
+  const idxBase = new Map(), idxOcm = new Map();
+  for (const b of bases) for (const t of String(b.tels || '').split(',')) if (t && !idxBase.has(t)) idxBase.set(t, { dia, fuente: b.fuente || '', archivo: b.archivo || '', canal: b.canal || '' });
+  for (const o of ocm) for (const f of o.filas || []) {
+    const t = String(f[0] || ''); if (!t) continue;
+    const x = { dia, hora: f[1] || '', canal: f[2] || '', skill: f[3] || '', tip: f[4] || '', asesor: f[5] || '', nivel: +f[6] || 0, proc: f[7] || '', campana: o.campana || '' };
+    const p = idxOcm.get(t);
+    if (!p || x.nivel > p.nivel || (x.nivel === p.nivel && x.hora > p.hora)) idxOcm.set(t, x);
+  }
+  const r = { t: Date.now(), idxBase, idxOcm };
+  ORIGEN_DIA.set(dia, r);
+  while (ORIGEN_DIA.size > 30) ORIGEN_DIA.delete(ORIGEN_DIA.keys().next().value);
+  return r;
+}
+app.get('/api/panel/origen-ventas', exigirClave, cachear(120000), async (req, res) => {
+  try {
+    // v = "id~dia~tel1.tel2|id~dia~tel…"
+    const items = String(req.query.v || '').split('|').slice(0, 80).map((x) => { const [id, dia, tels] = x.split('~'); return { id, dia, tels: String(tels || '').split('.').map((t) => t.replace(/\D/g, '').slice(-10)).filter((t) => t.length >= 7) }; }).filter((x) => x.id && /^\d{4}-\d{2}-\d{2}$/.test(x.dia || ''));
+    const dias = new Set();
+    for (const it of items) for (let k = 0; k <= 3; k++) dias.add(sumarDias(it.dia, -k));
+    if (dias.size > 45) return res.status(400).json({ error: 'Demasiados días: filtra un rango más corto.' });
+    const idx = {};
+    for (const d of dias) { try { idx[d] = await indiceOrigen(d); } catch (e) { console.error('origen', d, e.message); } }
+    const nombres = {};
+    const nombreDe = async (ced) => { if (!ced) return ''; if (!(ced in nombres)) { const f = await resolverAsesor(ced).catch(() => null); nombres[ced] = f?.nombre || ''; } return nombres[ced]; };
+    const out = {};
+    for (const it of items) {
+      let base = null, ocm = null;
+      for (let k = 0; k <= 3 && (!base || !ocm); k++) {
+        const I = idx[sumarDias(it.dia, -k)]; if (!I) continue;
+        for (const t of it.tels) { if (!base && I.idxBase.has(t)) base = I.idxBase.get(t); if (!ocm && I.idxOcm.has(t)) ocm = I.idxOcm.get(t); }
+      }
+      if (ocm) ocm = { ...ocm, asesorNombre: await nombreDe(ocm.asesor) };
+      out[it.id] = { base, ocm };
+    }
+    res.json({ origen: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/panel/ocm/unicos', exigirClave, cachear(180000), async (req, res) => {
   try {
     const { desde, hasta } = req.query;

@@ -765,6 +765,17 @@ async function diasOcm() {
   if (error) throw error;
   return data || [];
 }
+// Origen de las ventas: bases cargadas (fuente / sub-base) y llamadas del marcador OCM de un día, solo los campos necesarios
+async function leerOrigenDia(dia) {
+  const c = getClient();
+  const [b, o] = await Promise.all([
+    c.from('marce_base_dia').select('dia, archivo, fuente, canal, tels').eq('dia', dia).limit(200),
+    c.from('marce_ocm_dia').select('dia, campana, filas').eq('dia', dia).limit(50),
+  ]);
+  if (b.error) throw b.error;
+  if (o.error) throw o.error;
+  return { bases: b.data || [], ocm: o.data || [] };
+}
 async function leerOcmDia(dia) {
   const { data, error } = await getClient().from('marce_ocm_dia').select('*').eq('dia', dia);
   if (error) throw error;
@@ -1030,7 +1041,7 @@ module.exports = {
   ventasGestionadasDia,
   ventasPorAgenda,
   leerCampanasDia, guardarCampanaDia,
-  guardarOcmDia, leerOcmDias, borrarOcmDia, marcePorTelefonos, marceDesde, leerOcmMarcados, leerOcmResumenes, leerOcmFila, guardarOcmResumen, compactarOcmDia, ventasCreadasEntre,
+  guardarOcmDia, leerOcmDias, borrarOcmDia, marcePorTelefonos, marceDesde, leerOcmMarcados, leerOrigenDia, leerOcmResumenes, leerOcmFila, guardarOcmResumen, compactarOcmDia, ventasCreadasEntre,
   guardarBaseDia, leerBasesDia, diasBases, borrarBaseDia, leerOcmDia, diasOcm, interesadosDelDia,
   llavesVentas, insertarVentasLote, deshacerImportacion, contarImportadas,
   panelDatos,
