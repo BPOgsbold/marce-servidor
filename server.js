@@ -1685,7 +1685,7 @@ const PERMISO_RUTA = {
   '/api/panel/auditar': ['gestion'], '/api/panel/registro': ['editar'], '/api/panel/editar': ['editar'], '/api/panel/eliminar': ['eliminar'],
   '/api/panel/config': ['administrar'], '/api/panel/asesores': ['administrar'], '/api/panel/asesores/lote': ['administrar'], '/api/panel/asesores/unir': ['administrar'],
   '/api/panel/homologar-direcciones': ['administrar'], '/api/panel/usuarios': ['usuarios'],
-  '/api/panel/importar': ['usuarios'], '/api/panel/importar/enlazar': ['usuarios'], '/api/panel/campana-dia': ['administrar'], '/api/panel/ocm': ['administrar'], '/api/panel/ocm/borrar': ['administrar'], '/api/panel/ocm/compactar': ['administrar'], '/api/panel/base-asesor/cargar': ['administrar'], '/api/panel/base-asesor/accion': ['administrar'], '/api/panel/bases': ['administrar'], '/api/panel/bases/borrar': ['administrar'], '/api/panel/importar/deshacer': ['usuarios'],
+  '/api/panel/importar': ['usuarios'], '/api/panel/importar/enlazar': ['usuarios'], '/api/panel/campana-dia': ['administrar'], '/api/panel/ocm': ['administrar'], '/api/panel/ocm/borrar': ['administrar'], '/api/panel/ocm/compactar': ['administrar'], '/api/panel/aux': ['administrar'], '/api/panel/aux/borrar': ['administrar'], '/api/panel/base-asesor/cargar': ['administrar'], '/api/panel/base-asesor/accion': ['administrar'], '/api/panel/bases': ['administrar'], '/api/panel/bases/borrar': ['administrar'], '/api/panel/importar/deshacer': ['usuarios'],
 };
 app.use('/api/panel', (req, res, next) => {
   if (req.method !== 'POST' || req.path === '/login' || req.path === '/mi-clave') return next();
@@ -2336,6 +2336,65 @@ app.get('/api/panel/origen-ventas', exigirClave, cachear(120000), async (req, re
     }
     res.json({ origen: out });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ---------- ⏱ Control de AUX: tiempos del marcador por asesor y hora, cruzados con llamadas OCM, Marce y la base por asesor ----------
+const ERR_AUX = (err) => (/marce_aux_dia/.test(err.message || '') ? 'Falta correr supabase_aux.sql en Supabase.' : err.message);
+app.post('/api/panel/aux', exigirClave, async (req, res) => {
+  try {
+    const { dia, filas, archivo } = req.body || {};
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dia || '')) return res.status(400).json({ error: 'Falta la fecha del archivo.' });
+    if (!Array.isArray(filas) || !filas.length) return res.status(400).json({ error: 'El archivo no trae registros de AUX.' });
+    const limpias = filas.slice(0, 20000).map((f) => [soloDigitos(f[0]), String(f[1] || '').slice(0, 120), String(f[2] || '').slice(0, 120), String(f[3] || '').slice(0, 120), /^\d{1,2}/.test(String(f[4] || '')) ? String(f[4]).padStart(5, '0').slice(0, 5) : '',
+      Object.fromEntries(Object.entries(f[5] || {}).filter(([, v]) => +v > 0).map(([k, v]) => [String(k).toUpperCase().slice(0, 40), Math.round(+v)]))]).filter((f) => f[0] || f[1]);
+    await db.guardarAuxDia(dia, limpias, archivo ? String(archivo).slice(0, 200) : null, req.usuario?.nombre || null);
+    res.json({ ok: true, filas: limpias.length });
+  } catch (err) { res.status(500).json({ error: ERR_AUX(err) }); }
+});
+app.post('/api/panel/aux/borrar', exigirClave, async (req, res) => {
+  try { if (!/^\d{4}-\d{2}-\d{2}$/.test(req.body?.dia || '')) return res.status(400).json({ error: 'Fecha inválida.' }); await db.borrarAuxDia(req.body.dia); res.json({ ok: true }); }
+  catch (err) { res.status(500).json({ error: ERR_AUX(err) }); }
+});
+app.get('/api/panel/aux', exigirClave, cachear(90000), async (req, res) => {
+  try {
+    const { desde, hasta } = req.query;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(desde || '') || !/^\d{4}-\d{2}-\d{2}$/.test(hasta || '')) return res.status(400).json({ error: 'Fechas inválidas.' });
+    if (desde < sumarDias(hasta, -62)) return res.status(400).json({ error: 'Elige máximo 2 meses.' });
+    const aux = await db.leerAuxDias(desde, hasta);
+    // act["dia|cedula|HH"] = { ll llamadas, c contactos, e efectivos, i interesados OCM, vo ventas OCM, mi interesados Marce, mv ventas Marce, bg gestiones base, bc contestaron }
+    const act = {};
+    const A = (dia, ced, h) => (act[dia + '|' + ced + '|' + (h || '')] ??= { ll: 0, c: 0, e: 0, i: 0, vo: 0, mi: 0, mv: 0, bg: 0, bc: 0 });
+    const avisos = [];
+    // 1) Llamadas del marcador OCM por asesor (cédula) y hora, desde el resumen de cada día
+    try {
+      const filas = await db.leerOcmResumenes(hasta, desde);
+      const pend = await completarResumenes(filas, 8000);
+      if (pend > 0) { res.locals.guardarCache = null; avisos.push(`${pend} día(s) de OCM aún calculando: vuelve a actualizar en un momento.`); }
+      for (const f of filas) for (const [, a, , nv, n, h] of f.resumen?.tips || []) {
+        const ced = soloDigitos(a); if (!ced) continue;
+        const x = A(f.dia, ced, String(h || '').slice(0, 2)); x.ll += n; if (nv >= 2) x.c += n; if (nv >= 3) x.e += n; if (nv >= 5) x.i += n; if (nv >= 6) x.vo += n;
+      }
+    } catch (e) { avisos.push('OCM: ' + e.message); }
+    // 2) Interesados y ventas registrados en Marce (por nombre del asesor → cédula)
+    const ases = await db.listarAsesores().catch(() => []);
+    const nombres = Object.fromEntries(ases.map((a) => [String(a.cedula), a.nombre]));
+    const porNombre = new Map(ases.map((a) => [norm(a.nombre).replace(/\s+/g, ' '), String(a.cedula)]));
+    const cedDe = (nom) => porNombre.get(norm(nom).replace(/\s+/g, ' ')) || '';
+    const diaHora = (iso) => { const d = new Date(Date.parse(iso) - 5 * 3600e3).toISOString(); return [d.slice(0, 10), d.slice(11, 13)]; };
+    try {
+      const m = await db.marceActividadEntre(isoColombia(desde, false), isoColombia(hasta, true));
+      for (const r of m.interesados) { const ced = cedDe(r.asesor); if (!ced) continue; const [d, h] = diaHora(r.created_at); A(d, ced, h).mi += 1; }
+      for (const r of m.ventas) { const ced = cedDe(r.asesor); if (!ced) continue; const [d, h] = diaHora(r.created_at); A(d, ced, h).mv += 1; }
+    } catch (e) { avisos.push('Marce: ' + e.message); }
+    // 3) Gestiones de la base por asesor
+    try {
+      const ini = isoColombia(desde, false), fin = isoColombia(hasta, true);
+      for (const f of await db.leerBaseAsesorCampos(null, 'cedula, gestionado_at, contesto')) {
+        if (!f.gestionado_at || f.gestionado_at < ini || f.gestionado_at >= fin || esBolsa(f.cedula)) continue;
+        const [d, h] = diaHora(f.gestionado_at); const x = A(d, String(f.cedula), h); x.bg += 1; if (f.contesto) x.bc += 1;
+      }
+    } catch (e) { /* la tabla puede no existir */ }
+    res.json({ aux: aux.map((d) => ({ dia: d.dia, filas: d.filas, archivo: d.archivo, actualizado: d.actualizado, por: d.cargado_por })), act, nombres, avisos });
+  } catch (err) { res.status(500).json({ error: ERR_AUX(err) }); }
 });
 app.get('/api/panel/ocm/unicos', exigirClave, cachear(180000), async (req, res) => {
   try {

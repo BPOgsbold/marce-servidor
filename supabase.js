@@ -776,6 +776,35 @@ async function leerOrigenDia(dia) {
   if (o.error) throw o.error;
   return { bases: b.data || [], ocm: o.data || [] };
 }
+// ---------- ⏱ Control de AUX ----------
+async function guardarAuxDia(dia, filas, archivo, por) {
+  const { error } = await getClient().from('marce_aux_dia').upsert({ dia, filas, archivo: archivo || null, cargado_por: por || null, actualizado: new Date().toISOString() });
+  if (error) throw error;
+}
+async function leerAuxDias(desde, hasta) {
+  const { data, error } = await getClient().from('marce_aux_dia').select('dia, filas, archivo, cargado_por, actualizado').gte('dia', desde).lte('dia', hasta).order('dia').limit(100);
+  if (error) throw error;
+  return data || [];
+}
+async function borrarAuxDia(dia) {
+  const { error } = await getClient().from('marce_aux_dia').delete().eq('dia', dia);
+  if (error) throw error;
+}
+// Interesados y ventas de Marce en un rango: solo asesor y hora (para cruzar con el AUX)
+async function marceActividadEntre(desdeIso, hastaIso) {
+  const leer = async (tabla) => {
+    let filas = [];
+    for (let i = 0; i < 40000; i += 1000) {
+      const { data, error } = await getClient().from(tabla).select('asesor, created_at').gte('created_at', desdeIso).lt('created_at', hastaIso).order('created_at').range(i, i + 999);
+      if (error) throw error;
+      filas = filas.concat(data || []);
+      if (!data || data.length < 1000) break;
+    }
+    return filas;
+  };
+  const [interesados, ventas] = await Promise.all([leer('interesados'), leer('ventas')]);
+  return { interesados, ventas };
+}
 async function leerOcmDia(dia) {
   const { data, error } = await getClient().from('marce_ocm_dia').select('*').eq('dia', dia);
   if (error) throw error;
@@ -1041,7 +1070,7 @@ module.exports = {
   ventasGestionadasDia,
   ventasPorAgenda,
   leerCampanasDia, guardarCampanaDia,
-  guardarOcmDia, leerOcmDias, borrarOcmDia, marcePorTelefonos, marceDesde, leerOcmMarcados, leerOrigenDia, leerOcmResumenes, leerOcmFila, guardarOcmResumen, compactarOcmDia, ventasCreadasEntre,
+  guardarOcmDia, leerOcmDias, borrarOcmDia, marcePorTelefonos, marceDesde, leerOcmMarcados, leerOrigenDia, guardarAuxDia, leerAuxDias, borrarAuxDia, marceActividadEntre, leerOcmResumenes, leerOcmFila, guardarOcmResumen, compactarOcmDia, ventasCreadasEntre,
   guardarBaseDia, leerBasesDia, diasBases, borrarBaseDia, leerOcmDia, diasOcm, interesadosDelDia,
   llavesVentas, insertarVentasLote, deshacerImportacion, contarImportadas,
   panelDatos,
